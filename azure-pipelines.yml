@@ -1,0 +1,107 @@
+trigger:
+  branches:
+    include: [ main ]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Create these as secret/non-secret pipeline variables:
+  # ACR_NAME, ACR_LOGIN_SERVER, AZURE_SERVICE_CONNECTION
+  IMAGE_NAME: devsecops-demo
+  IMAGE_TAG: $(Build.BuildId)
+
+stages:
+- stage: Validate
+  displayName: Test and security checks
+  jobs:
+  - job: Validate
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12'
+    - script: |
+        python -m pip install -r app/requirements.txt pytest
+        cd app
+        pytest -q
+      displayName: Unit tests
+    - script: |
+        docker run --rm -v "$(Build.SourcesDirectory):/src" \
+          bridgecrew/checkov:latest -d /src/terraform --quiet
+      displayName: Terraform security scan (Checkov)
+      continueOnError: false
+    - script: |
+        docker run --rm -v "$(Build.SourcesDirectory):/path" \
+          zricethezav/gitleaks:latest detect --source=/path --no-git --redact
+      displayName: Secret scan (Gitleaks)
+
+- stage: BuildAndPush
+  displayName: Build, scan and push image
+  dependsOn: Validate
+  jobs:
+  - job: Build
+    steps:
+    - task: Docker@2
+      displayName: Build image
+      inputs:
+        command: build
+        repository: $(IMAGE_NAME)
+        Dockerfile: app/Dockerfile
+        buildContext: app
+        tags: $(IMAGE_TAG)
+    - script: |
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+          aquasec/trivy:latest image --exit-code 1 --severity HIGH,CRITICAL \
+          $(IMAGE_NAME):$(IMAGE_TAG)
+      displayName: Trivy image scan
+    - task: Docker@2
+      displayName: Login to ACR and push
+      inputs:
+        command: buildAndPush
+        containerRegistry: $(ACR_SERVICE_CONNECTION)
+        repository: $(IMAGE_NAME)
+        Dockerfile: app/Dockerfile
+        buildContext: app
+        tags: $(IMAGE_TAG)
+
+- stage: Deploy
+  displayName: Deploy to AKS
+  dependsOn: BuildAndPush
+  jobs:
+  - deployment: DeployAKS
+    environment: dev-aks
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: Kubernetes@1
+            displayName: Deploy manifests
+            inputs:
+              connectionType: Azure Resource Manager
+              azureSubscriptionEndpoint: $(AZURE_SERVICE_CONNECTION)
+              azureResourceGroup: $(AKS_RESOURCE_GROUP)
+              kubernetesCluster: $(AKS_CLUSTER_NAME)
+              namespace: default
+              command: apply
+              useConfigurationFile: true
+              configuration: kubernetes/deployment.yaml
+          - task: Kubernetes@1
+            displayName: Update image
+            inputs:
+              connectionType: Azure Resource Manager
+              azureSubscriptionEndpoint: $(AZURE_SERVICE_CONNECTION)
+              azureResourceGroup: $(AKS_RESOURCE_GROUP)
+              kubernetesCluster: $(AKS_CLUSTER_NAME)
+              namespace: default
+              command: set
+              arguments: image deployment/devsecops-demo web=$(ACR_LOGIN_SERVER)/$(IMAGE_NAME):$(IMAGE_TAG)
+          - task: Kubernetes@1
+            displayName: Verify rollout
+            inputs:
+              connectionType: Azure Resource Manager
+              azureSubscriptionEndpoint: $(AZURE_SERVICE_CONNECTION)
+              azureResourceGroup: $(AKS_RESOURCE_GROUP)
+              kubernetesCluster: $(AKS_CLUSTER_NAME)
+              namespace: default
+              command: rollout
+              arguments: status deployment/devsecops-demo --timeout=180s
