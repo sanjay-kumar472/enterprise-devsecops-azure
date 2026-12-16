@@ -68,10 +68,18 @@ jobs:
           framework: terraform
           soft_fail: true
 
+      
+      - name: Prepare Gitleaks Report
+        run: |
+          rm -f results.sarif
+          touch results.sarif
+          chmod 666 results.sarif
+
       - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
 
   docker-build:
     name: Docker Build and Trivy Scan
